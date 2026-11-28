@@ -145,6 +145,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.nvtx._node_contexts, {})
 
     def test_actual_stable_topk_keeps_ties_nonfinite_and_input_immutable(self):
+        from megatron.core.fusions.fused_csa2_indexer import indexer_sort_rows
+
         path = fixtures.ROOT / "megatron/core/transformer/experimental_attention_variant/csa2.py"
         tree = ast.parse(path.read_text())
         method = next(node for cls in tree.body if isinstance(cls, ast.ClassDef)
@@ -156,7 +158,11 @@ class LifecycleTests(unittest.TestCase):
         outputs = []
         for enabled in (False, True):
             helper = self.nvtx if enabled else fixtures.load_nvtx(False)
-            namespace = {"torch": torch, "host_scope": helper.host_scope}
+            namespace = {
+                "torch": torch,
+                "host_scope": helper.host_scope,
+                "indexer_sort_rows": indexer_sort_rows,
+            }
             exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
             holder = SimpleNamespace(config=SimpleNamespace(csa_query_chunk_size=1), topk=3)
             outputs.append(namespace["select_indices"](holder, scores))
