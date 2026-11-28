@@ -21,7 +21,9 @@ from torch import nn
 
 from megatron.core.component_nvtx import component, forward_range, host_scope
 from megatron.core.fusions.fused_csa2_indexer import (
-    indexer_fusion_enabled, indexer_sort_rows, relu_weight_sum,
+    indexer_fusion_enabled,
+    indexer_sort_rows,
+    relu_weight_sum,
 )
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -37,6 +39,9 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     get_window_topk_idxs,
     get_window_topk_idxs_thd,
     unfused_compressed_sparse_attn,
+)
+from megatron.core.transformer.experimental_attention_variant.csa2_recompute import (
+    selection_checkpoint,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
@@ -1576,24 +1581,34 @@ class CompressedSparseAttention2(MegatronModule):
                         f"{self.config.csa2_candidate_source_layer} in the same CSA2State."
                     )
                 candidates = state.candidates
-            with torch.set_grad_enabled(use_indexer_loss):
-                state.global_indices, scores, candidate_blocks = self.indexer.forward_with_scores(
-                    x.detach(),
-                    qr.detach(),
-                    None,
-                    self.rotary_pos_emb,
-                    indexer_k=state.indexer_k,
-                    indexer_k_flat=state.indexer_k_flat,
-                    candidates=candidates,
-                    thd_layout=thd_layout,
-                    compressed_layout=state.compressed_layout,
-                    return_scores=use_indexer_loss
-                    and not (self.use_fused_kernels and self.indexer.use_fused_kernels),
-                    return_candidates=self.is_candidate_source,
-                    return_loss_inputs=use_indexer_loss
-                    and self.use_fused_kernels
-                    and self.indexer.use_fused_kernels,
-                    cp_group=cp_group,
+
+            def compute_selection():
+                with torch.set_grad_enabled(use_indexer_loss):
+                    return self.indexer.forward_with_scores(
+                        x.detach(),
+                        qr.detach(),
+                        None,
+                        self.rotary_pos_emb,
+                        indexer_k=state.indexer_k,
+                        indexer_k_flat=state.indexer_k_flat,
+                        candidates=candidates,
+                        thd_layout=thd_layout,
+                        compressed_layout=state.compressed_layout,
+                        return_scores=use_indexer_loss
+                        and not (self.use_fused_kernels and self.indexer.use_fused_kernels),
+                        return_candidates=self.is_candidate_source,
+                        return_loss_inputs=use_indexer_loss
+                        and self.use_fused_kernels
+                        and self.indexer.use_fused_kernels,
+                        cp_group=cp_group,
+                    )
+
+            cache = selection_checkpoint()
+            if cache is None:
+                state.global_indices, scores, candidate_blocks = compute_selection()
+            else:
+                state.global_indices, scores, candidate_blocks = cache.select(
+                    self, state, x, qr, candidates, compute_selection, cp_group=cp_group
                 )
             if self.is_candidate_source:
                 state.candidates = candidate_blocks

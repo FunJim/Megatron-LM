@@ -11,6 +11,8 @@ import copy
 import gc
 import inspect
 import os
+import sys
+import traceback
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
@@ -38,7 +40,11 @@ from megatron.core.pipeline_parallel.schedules import (
 from megatron.core.pipeline_parallel.typed_p2p_communication import _pack_header, _unpack_header
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import mappings
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.tensor_parallel import random as checkpoint_rng
+from megatron.core.tensor_parallel.random import (
+    get_cuda_rng_tracker,
+    model_parallel_cuda_manual_seed,
+)
 from megatron.core.transformer import transformer_config as config_runtime
 from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
 from megatron.core.transformer.experimental_attention_variant import csa2 as csa2_runtime
@@ -98,12 +104,17 @@ from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_distr
 from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_distributed_pipeline import (
     _reference_parameter_name,
 )
-from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_pipeline import _FFN
+from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_pipeline import (
+    _FFN as _FFN,
+)
 from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_pipeline import (
     _config as _pipeline_config,
 )
 from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_pipeline import (
     _pattern as _pipeline_pattern,
+)
+from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_pipeline import (
+    _stack as _pipeline_stack,
 )
 from tests.unit_tests.transformer.experimental_attention_variant.test_csa2_recompute import (
     cpu_checkpoint_rng as cpu_checkpoint_rng,
@@ -1244,6 +1255,235 @@ def test_cp_pipeline_roundtrip_keeps_local_queries_and_global_keys(cp_size, cp_r
         assert boundary.payload_spec(config, rows, 1, explicit_params) == descriptor
 
 
+def _indexer_zero_root_boundaries(config, plan):
+    """Select actual differentiable K outputs, not all indexer parameters.
+
+    Full Hybrid checkpoint groups return CSA2State.save_for_recompute() floats.
+    CheckpointFunction backward receives materialized zero for an unused output
+    and traverses each replay output requiring grad (random.py). PP backward
+    similarly supplies zero for an unused differentiable payload slot
+    (pipeline_payload.py). With coeff=0 the PP K slot is NOT differentiable;
+    only a K produced locally and exported by a full checkpoint can add a root.
+    """
+    pattern = "".join(chunk.layer_pattern for chunk in plan)
+    owners = {}
+
+    def add_boundary(offset, owner):
+        if owner is not None and owner not in owners:
+            last_attention = max(i for i in range(offset) if pattern[i] in "DW")
+            owners[owner] = last_attention
+
+    for chunk in plan:
+        incoming = chunk.incoming
+        incoming_owner = (
+            incoming.kv_source_layer
+            if incoming is not None
+            and incoming.needs_indexer_k
+            and incoming.indexer_k_requires_grad
+            else None
+        )
+        if config.recompute_granularity == "full":
+            uniform = config.recompute_method == "uniform"
+            size = config.recompute_num_layers if uniform else 1
+            for start in range(0, len(chunk.layer_pattern), size):
+                if not uniform and start >= config.recompute_num_layers:
+                    break
+                offset = chunk.layer_offset + min(start + size, len(chunk.layer_pattern))
+                # An incoming aux-off PP K is detached, even though the global
+                # single-stage state still has the owner's original graph.
+                local_owners = [
+                    owner
+                    for owner in config.csa2_kv_source_layers
+                    if chunk.layer_offset <= owner < offset
+                ]
+                owner = max(local_owners) if local_owners else incoming_owner
+                add_boundary(offset, owner)
+        outgoing = chunk.outgoing
+        if outgoing is not None and outgoing.needs_indexer_k and outgoing.indexer_k_requires_grad:
+            add_boundary(outgoing.layer_offset, outgoing.kv_source_layer)
+    # Repeated checkpoint/FFN relays of the same owner's K contribute only
+    # zero, so one root preserves the graph/None semantics without extra edges.
+    return {layer: owner for owner, layer in owners.items()}
+
+
+@contextmanager
+def _reference_indexer_zero_roots(reference, boundaries):
+    """Keep forward-local K edges at the selected boundaries until backward."""
+    roots, handles = {}, []
+
+    def capture(module, args, kwargs, output):
+        owner = boundaries[module.layer_idx]
+        state = kwargs["csa2_state"]
+        assert state.kv_source_layer == owner
+        assert state.indexer_k is not None and state.indexer_k.requires_grad
+        roots[owner] = state.indexer_k
+
+    for module in reference.modules():
+        if (
+            isinstance(module, csa2_runtime.CompressedSparseAttention2)
+            and module.layer_idx in boundaries
+        ):
+            handles.append(module.register_forward_hook(capture, with_kwargs=True))
+    try:
+        yield roots
+        assert set(roots) == set(boundaries.values())
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def test_native_checkpoint_unused_indexer_output_materializes_zero(cpu_checkpoint_rng):
+    """A real checkpoint's unused side output has zero grad, unlike eager None."""
+    x = torch.tensor([2.0], requires_grad=True)
+    parameter = torch.nn.Parameter(torch.tensor([3.0]))
+
+    def forward(value):
+        return value * 2, parameter * 3
+
+    eager, _ = forward(x)
+    eager.sum().backward()
+    assert parameter.grad is None
+    expected_x_grad = x.grad.clone()
+    x.grad = None
+    checkpointed, _ = checkpoint_rng.checkpoint(forward, False, x)
+    assert torch.equal(checkpointed, eager)
+    checkpointed.sum().backward()
+    assert torch.equal(x.grad, expected_x_grad)
+    assert parameter.grad is not None
+    assert torch.equal(parameter.grad, torch.zeros_like(parameter))
+
+
+@pytest.mark.parametrize(
+    "cuts,method,count,coefficient,expected",
+    [
+        ((7, 8, 10), "uniform", 2, 0.0, {2: 2, 6: 6}),
+        ((7, 8, 10), "block", 2, 0.0, {}),
+        ((7,), "uniform", 12, 0.0, {6: 6}),
+        ((1,), "uniform", 12, 0.0, {10: 6}),
+        ((7,), None, None, 0.0, {}),
+        ((7,), None, None, 0.3, {6: 6}),
+        ((10,), None, None, 0.3, {}),
+    ],
+)
+def test_indexer_zero_root_boundaries_follow_checkpoint_and_payload_plan(
+    cuts, method, count, coefficient, expected
+):
+    config = replace(
+        _pipeline_config(coefficient=coefficient),
+        recompute_granularity="full" if method else None,
+        recompute_method=method,
+        recompute_num_layers=count,
+    )
+    plan = build_csa2_pipeline_plan(config, _pipeline_pattern(cuts), pp_size=2)
+    assert _indexer_zero_root_boundaries(config, plan) == expected
+
+
+@pytest.mark.parametrize("count,expected_owners", [(2, {2, 6}), (12, {6})])
+def test_reference_zero_roots_preserve_nonboundary_indexer_none(
+    native_attention, count, expected_owners
+):
+    config = _pipeline_config(coefficient=0.0, enable_hyper_connections=False)
+    torch.manual_seed(719)
+    eager = _pipeline_stack(config, attention=native_attention)
+    reference = _pipeline_stack(config, attention=native_attention)
+    reference.load_state_dict(eager.state_dict())
+    plan_config = replace(
+        config, recompute_granularity="full", recompute_method="uniform", recompute_num_layers=count
+    )
+    plan = build_csa2_pipeline_plan(plan_config, _pipeline_pattern((7,)), pp_size=2)
+    boundaries = _indexer_zero_root_boundaries(plan_config, plan)
+    x = torch.randn(8, 1, config.hidden_size, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    eager_output = eager(x, None)
+    with _reference_indexer_zero_roots(reference, boundaries) as roots:
+        reference_output = reference(reference_x, None)
+    assert set(roots) == expected_owners
+    assert torch.equal(reference_output, eager_output)
+    eager_output.square().sum().backward()
+    torch.autograd.backward(
+        (reference_output.square().sum(), *roots.values()),
+        (None, *(torch.zeros_like(root) for root in roots.values())),
+    )
+    assert torch.equal(reference_x.grad, x.grad)
+    expected = dict(eager.named_parameters())
+    for name, parameter in reference.named_parameters():
+        target = expected[name]
+        if ".indexer." in name:
+            owner = int(name.split(".")[1])
+            is_k = ".indexer.linear_wk." in name or ".indexer.k_norm." in name
+            assert target.grad is None, name
+            if owner in expected_owners and is_k:
+                assert parameter.grad is not None, name
+                assert torch.equal(parameter.grad, torch.zeros_like(parameter)), name
+            else:
+                assert parameter.grad is None, name
+        else:
+            assert (parameter.grad is None) == (target.grad is None), name
+            if parameter.grad is not None:
+                assert torch.equal(parameter.grad, target.grad), name
+
+
+def _pipeline_oracle_snapshot(
+    iteration, models, actual, aux, outputs, finalized_counts, total_tokens, count, config
+):
+    """Snapshot local pre-update values; never attach observer state to a module."""
+    parameters = tuple(dict(model.named_parameters()) for model in models)
+    gradients = tuple(
+        {
+            name: None if parameter.grad is None else parameter.grad.detach().clone()
+            for name, parameter in chunk.items()
+        }
+        for chunk in parameters
+    )
+    squared_norm = sum(
+        gradient.float().square().sum()
+        for chunk in gradients
+        for gradient in chunk.values()
+        if gradient is not None
+    )
+    return {
+        "iteration": iteration,
+        "gradients": gradients,
+        "parameters": tuple(
+            {name: parameter.detach().clone() for name, parameter in chunk.items()}
+            for chunk in parameters
+        ),
+        "parameter_memberships": tuple(
+            {
+                "named_parameters": tuple(chunk),
+                "requires_grad": tuple(
+                    name for name, parameter in chunk.items() if parameter.requires_grad
+                ),
+                "optimizer_updated": tuple(
+                    name for name, parameter in chunk.items() if parameter.grad is not None
+                ),
+            }
+            for chunk in parameters
+        ),
+        "actual_loss_logs": tuple(loss.detach().clone() for loss in actual),
+        "auxiliary_loss_logs": tuple(
+            {"layer_number": entry["layer_number"], "loss": entry["loss"].detach().clone()}
+            for entry in aux
+        ),
+        "outputs": tuple(output.detach().clone() for output in outputs),
+        "normalization": {
+            "total_tokens": total_tokens.detach().clone(),
+            "num_microbatches": count,
+            "per_token": config.calculate_per_token_loss,
+            "context_parallel_size": config.context_parallel_size,
+            "finalized_counts": tuple(value.detach().clone() for value in finalized_counts),
+            "indexer_loss_backward_scale": DSAIndexerLossAutoScaler.main_loss_backward_scale.detach().clone(),
+            "gradient_l2": torch.as_tensor(squared_norm).sqrt().detach().clone(),
+        },
+        "cpu_rng": torch.get_rng_state().clone(),
+        "cuda_rng": torch.cuda.get_rng_state().clone() if torch.cuda.is_available() else None,
+        "cuda_rng_tracker": {
+            name: (state.get_state() if isinstance(state, torch.Generator) else state).clone()
+            for name, state in get_cuda_rng_tracker().get_states().items()
+        },
+    }
+
+
 @contextmanager
 def _cp_pipeline_groups(cp_size=2, pp_size=2):
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -1259,7 +1499,15 @@ def _cp_pipeline_groups(cp_size=2, pp_size=2):
                 "cuda", torch.cuda.current_device()
             )
         finally:
-            Utils.destroy_model_parallel()
+            error = sys.exc_info()
+            if error[0] is not None:
+                # A peer may still be inside a pipeline collective. Do not hide
+                # this rank's original failure behind CUDA sync/global teardown
+                # barriers; let torchrun report it and terminate the workers.
+                print(f"[rank {dist.get_rank()}] CP pipeline oracle failed:", file=sys.stderr)
+                traceback.print_exception(*error, file=sys.stderr)
+            else:
+                Utils.destroy_model_parallel()
         return
     if not dist.is_initialized():
         dist.init_process_group("gloo", timeout=timedelta(seconds=90))
@@ -1287,6 +1535,66 @@ def _cp_pipeline_groups(cp_size=2, pp_size=2):
     finally:
         for group in (groups.pp, groups.cp, groups.tp):
             dist.destroy_process_group(group)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_cp_pipeline_gpu_teardown_preserves_original_error(monkeypatch, capsys, failed):
+    """Exercise the GPU branch without CUDA work or process-group collectives."""
+    destroyed = []
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(Utils, "initialize_model_parallel", lambda **kwargs: None)
+    monkeypatch.setattr(Utils, "destroy_model_parallel", lambda: destroyed.append(True))
+    monkeypatch.setattr(sys.modules[__name__], "model_parallel_cuda_manual_seed", lambda seed: None)
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
+    monkeypatch.setattr(dist, "get_rank", lambda: 3)
+    if failed:
+        with pytest.raises(RuntimeError, match="original oracle error"):
+            with _cp_pipeline_groups():
+                raise RuntimeError("original oracle error")
+        assert not destroyed
+        stderr = capsys.readouterr().err
+        assert "[rank 3] CP pipeline oracle failed:" in stderr
+        assert "RuntimeError: original oracle error" in stderr
+    else:
+        with _cp_pipeline_groups():
+            pass
+        assert destroyed == [True]
+        assert not capsys.readouterr().err
+
+
+def test_pipeline_oracle_snapshot_is_detached_and_keeps_local_memberships(loss_tracker):
+    models = [torch.nn.Linear(2, 1), torch.nn.Linear(2, 1)]
+    models[0].weight.grad = torch.ones_like(models[0].weight)
+    outputs = [torch.tensor([2.0], requires_grad=True)]
+    before_rng = torch.get_rng_state().clone()
+    snapshot = _pipeline_oracle_snapshot(
+        0,
+        models,
+        outputs,
+        [{"layer_number": 3, "loss": outputs[0]}],
+        outputs,
+        [],
+        torch.tensor(4),
+        2,
+        _pipeline_config(coefficient=0.0),
+    )
+    assert torch.equal(torch.get_rng_state(), before_rng)
+    assert snapshot["gradients"][0]["bias"] is None
+    assert snapshot["gradients"][1]["weight"] is None
+    assert snapshot["parameter_memberships"][0]["optimizer_updated"] == ("weight",)
+    assert snapshot["parameter_memberships"][1]["optimizer_updated"] == ()
+    assert not snapshot["outputs"][0].requires_grad
+    with torch.no_grad():
+        models[0].weight.add_(1)
+        models[0].weight.grad.zero_()
+        outputs[0].zero_()
+    assert torch.equal(snapshot["gradients"][0]["weight"], torch.ones_like(models[0].weight))
+    assert not torch.equal(snapshot["parameters"][0]["weight"], models[0].weight)
+    assert torch.equal(snapshot["outputs"][0], torch.tensor([2.0]))
+    assert torch.equal(snapshot["actual_loss_logs"][0], torch.tensor([2.0]))
+    assert torch.equal(snapshot["auxiliary_loss_logs"][0]["loss"], torch.tensor([2.0]))
 
 
 @pytest.mark.parametrize(
@@ -1320,7 +1628,17 @@ def test_cp_pp_vpp_matches_single_stage(
     batch_p2p=False,
     fused=False,
     graph_mode=None,
+    observer=None,
+    hybrid_recompute_sync=False,
 ):
+    """Compare the unchanged oracle tolerances; optionally observe complete steps.
+
+    ``observer(snapshot)`` runs after each training update. Gradients, parameters,
+    outputs/logs, normalization and RNG are detached clones from before update;
+    ``parameters_after_update`` contains post-update clones. Parameter names stay
+    local to each model chunk (tuple order matches ``models``), including None
+    gradients. No snapshots are retained on modules or built without an observer.
+    """
     with _cp_pipeline_groups() as (groups, device):
         monkeypatch.setattr(
             DSAIndexerLossAutoScaler, "main_loss_backward_scale", torch.ones(1, device=device)
@@ -1367,6 +1685,7 @@ def test_cp_pp_vpp_matches_single_stage(
             )
         elif recompute:
             config = replace(config, recompute_granularity="selective", recompute_modules=recompute)
+        config = replace(config, hybrid_recompute_sync=hybrid_recompute_sync)
         if graph_mode:
             config = replace(
                 config,
@@ -1396,6 +1715,7 @@ def test_cp_pp_vpp_matches_single_stage(
                 recompute_granularity=None,
                 recompute_method=None,
                 recompute_num_layers=None,
+                hybrid_recompute_sync=False,
                 dsa_kernel_backend="none",
                 cuda_graph_impl="none",
             ),
@@ -1423,6 +1743,11 @@ def test_cp_pp_vpp_matches_single_stage(
         ]
         plan = build_csa2_pipeline_plan(config, pattern, pp_size=pp_size, qkv_format="thd")
         chunks = [plan[vp * pp_size + rank] for vp in range(vp_size)]
+        zero_boundaries = (
+            _indexer_zero_root_boundaries(config, plan)
+            if not forward_only and not coefficient
+            else {}
+        )
         ref_parameters = dict(reference.named_parameters())
         with torch.no_grad():
             for stage, chunk in zip(models, chunks):
@@ -1466,7 +1791,7 @@ def test_cp_pp_vpp_matches_single_stage(
             monkeypatch.setattr(
                 "megatron.core.pipeline_parallel.typed_p2p_communication._unpack_header", no_header
             )
-        for _ in range(2):
+        for iteration in range(2):
             expected, expected_outputs = [], []
             reference.zero_grad(set_to_none=True)
             for stage in models:
@@ -1478,13 +1803,14 @@ def test_cp_pp_vpp_matches_single_stage(
             with torch.set_grad_enabled(not forward_only):
                 for tokens, labels, valid, params in batches:
                     ref_rows = rows if reference_cp > 1 else slice(None)
-                    losses = reference(
-                        tokens[:, ref_rows],
-                        None,
-                        None,
-                        labels=labels[:, ref_rows],
-                        packed_seq_params=params,
-                    )
+                    with _reference_indexer_zero_roots(reference, zero_boundaries) as zero_roots:
+                        losses = reference(
+                            tokens[:, ref_rows],
+                            None,
+                            None,
+                            labels=labels[:, ref_rows],
+                            packed_seq_params=params,
+                        )
                     expected_outputs.append(losses.detach())
                     loss = (losses.float() * valid[:, ref_rows]).sum()
                     logged = (loss / valid.sum().clamp_min(1)).detach()
@@ -1492,7 +1818,15 @@ def test_cp_pp_vpp_matches_single_stage(
                         dist.all_reduce(logged, group=groups.cp)
                     expected.append(logged)
                     if not forward_only:
-                        (loss if per_token else loss / valid.sum().clamp_min(1) / count).backward()
+                        normalized = loss if per_token else loss / valid.sum().clamp_min(1) / count
+                        # Match unused differentiable checkpoint/payload outputs
+                        # with explicit zero grad_tensors, without changing the
+                        # loss value, main-loss math or None-gradient assertion.
+                        roots = tuple(zero_roots.values())
+                        torch.autograd.backward(
+                            (normalized, *roots),
+                            (None, *(torch.zeros_like(root) for root in roots)),
+                        )
             if not forward_only:
                 for parameter in reference.parameters():
                     if parameter.grad is not None:
@@ -1503,6 +1837,7 @@ def test_cp_pp_vpp_matches_single_stage(
             reference_aux = list(loss_tracker)
             loss_tracker.clear()
             actual, payload_refs, finalized_counts = [], [], []
+            actual_outputs = [] if observer is not None else None
 
             def finalize(models, num_tokens, **kwargs):
                 assert per_token and kwargs["pg_collection"] is groups
@@ -1537,6 +1872,8 @@ def test_cp_pp_vpp_matches_single_stage(
                     payload_refs.append(weakref.ref(output))
 
                 def loss_func(losses):
+                    if actual_outputs is not None:
+                        actual_outputs.append(losses.detach().clone())
                     expected_rows = slice(None) if reference_cp > 1 else rows
                     torch.testing.assert_close(
                         losses, expected_outputs[len(actual)][:, expected_rows], **tolerance
@@ -1631,6 +1968,21 @@ def test_cp_pp_vpp_matches_single_stage(
                             error = (parameter.grad.float() - target.grad.float()).norm()
                             bound = 3 * torch.finfo(dtype).eps * target.grad.float().norm() + 1e-6
                             assert error <= bound, f"{name}: {error} > {bound}"
+                snapshot = (
+                    _pipeline_oracle_snapshot(
+                        iteration,
+                        models,
+                        actual,
+                        loss_tracker,
+                        actual_outputs,
+                        finalized_counts,
+                        total_tokens,
+                        count,
+                        config,
+                    )
+                    if observer is not None
+                    else None
+                )
                 with torch.no_grad():
                     for stage in models:
                         for parameter in stage.parameters():
@@ -1645,6 +1997,15 @@ def test_cp_pp_vpp_matches_single_stage(
                                 _reference_parameter_name(name, chunk.layer_offset)
                             ]
                             torch.testing.assert_close(parameter, target, **tolerance, msg=name)
+                if observer is not None:
+                    snapshot["parameters_after_update"] = tuple(
+                        {
+                            name: parameter.detach().clone()
+                            for name, parameter in stage.named_parameters()
+                        }
+                        for stage in models
+                    )
+                    observer(snapshot)
 
 
 @pytest.mark.parametrize(

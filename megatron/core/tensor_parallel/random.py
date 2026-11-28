@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any, Optional, TypeVar, Union
 
 import torch
@@ -658,6 +659,28 @@ _R = TypeVar('_R')
 _Ts = TypeVarTuple('_Ts')
 
 
+_CHECKPOINT_WITH_CONTEXTS_ACTIVE = ContextVar("checkpoint_with_contexts_active", default=False)
+
+
+class _CheckpointWithContexts:
+    """Keep explicit forward/replay contexts out of the autograd apply signature."""
+
+    def __init__(self, function, context_fn):
+        self.function = function
+        self.forward_context, self.replay_context = context_fn()
+
+    def __call__(self, *args):
+        return self.function(*args)
+
+    def _run(self, context, args, function=None):
+        token = _CHECKPOINT_WITH_CONTEXTS_ACTIVE.set(True)
+        try:
+            with context:
+                return (self.function if function is None else function)(*args)
+        finally:
+            _CHECKPOINT_WITH_CONTEXTS_ACTIVE.reset(token)
+
+
 class CheckpointFunction(torch.autograd.Function):
     """Checkpoint Function
 
@@ -674,7 +697,20 @@ class CheckpointFunction(torch.autograd.Function):
         distribute_saved_activations: bool,
         *args: Unpack[_Ts],
     ) -> _R:
-        """Forward pass."""
+        """Forward pass with an explicit initial-forward scope when requested."""
+        if isinstance(run_function, _CheckpointWithContexts):
+            try:
+                return run_function._run(
+                    run_function.forward_context,
+                    (ctx, run_function, distribute_saved_activations, *args),
+                    CheckpointFunction._forward,
+                )
+            finally:
+                _unset_checkpointing()
+        return CheckpointFunction._forward(ctx, run_function, distribute_saved_activations, *args)
+
+    @staticmethod
+    def _forward(ctx, run_function, distribute_saved_activations, *args):
         _set_checkpointing()
 
         ctx.run_function = run_function
@@ -703,7 +739,18 @@ class CheckpointFunction(torch.autograd.Function):
     # pylint: disable=missing-function-docstring
     @staticmethod
     def backward(ctx, *args):
-        """Backward pass."""
+        """Backward pass with an explicit replay scope, including exceptional exits."""
+        if isinstance(ctx.run_function, _CheckpointWithContexts):
+            try:
+                return ctx.run_function._run(
+                    ctx.run_function.replay_context, (ctx, *args), CheckpointFunction._backward
+                )
+            finally:
+                _unset_checkpointing()
+        return CheckpointFunction._backward(ctx, *args)
+
+    @staticmethod
+    def _backward(ctx, *args):
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
 
         if not torch.autograd._is_checkpoint_valid() and not is_graph_capturing():
@@ -743,10 +790,20 @@ class CheckpointFunction(torch.autograd.Function):
 
 
 def checkpoint(
-    function: Callable[[Unpack[_Ts]], _R], distribute_saved_activations: bool, *args: Unpack[_Ts]
+    function: Callable[[Unpack[_Ts]], _R],
+    distribute_saved_activations: bool,
+    *args: Unpack[_Ts],
+    context_fn: (
+        Callable[[], tuple[contextlib.AbstractContextManager, contextlib.AbstractContextManager]]
+        | None
+    ) = None,
 ) -> _R:
     """Checkpoint a model or part of the model.
-    This has been directly copied from torch.utils.checkpoint."""
+
+    ``context_fn``, when supplied, returns independent initial-forward and
+    backward-replay context managers. It does not change the autograd arguments
+    or gradients, and is not entered when graph execution bypasses checkpointing.
+    """
     from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
 
     # Skip checkpointing during CUDA graph warmup and capture, matching the behavior of
@@ -754,6 +811,10 @@ def checkpoint(
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
+    if _CHECKPOINT_WITH_CONTEXTS_ACTIVE.get():
+        raise RuntimeError("Nested native checkpoints with explicit contexts are unsupported")
+    if context_fn is not None:
+        function = _CheckpointWithContexts(function, context_fn)
     return CheckpointFunction.apply(function, distribute_saved_activations, *args)
 
 

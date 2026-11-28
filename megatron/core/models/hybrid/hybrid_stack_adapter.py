@@ -22,6 +22,9 @@ from megatron.core.pipeline_parallel.pipeline_payload import (
     PipelinePayloadFactory,
     PipelinePayloadSpec,
 )
+from megatron.core.transformer.experimental_attention_variant.csa2_recompute import (
+    selection_checkpoint_context_fn,
+)
 from megatron.core.transformer.hyper_connection import SinglePassMHCState
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -206,7 +209,16 @@ def checkpointed_hybrid_forward(
                 )
             else:
                 outputs = tensor_parallel.checkpoint(
-                    forward, config.distribute_saved_activations, *args
+                    forward,
+                    config.distribute_saved_activations,
+                    *args,
+                    context_fn=selection_checkpoint_context_fn(
+                        config,
+                        group_layers=(
+                            layers[index]
+                            for index in range(start, min(start + group_size, len(layers)))
+                        ),
+                    ),
                 )
             remaining -= 1
         else:
