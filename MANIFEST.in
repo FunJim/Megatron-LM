@@ -1,5 +1,6 @@
 include megatron/core/requirements.txt
 include megatron/core/README.md
 include megatron/core/package_info.py
+include megatron/core/resharding/nvshmem_copy_service/kernels/chunked_kernel.cu
 global-exclude LICENSE
 recursive-include requirements *
