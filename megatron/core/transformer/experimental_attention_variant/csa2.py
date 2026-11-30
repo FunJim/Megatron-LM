@@ -44,6 +44,9 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_can
     candidate_blocks_from_scores,
     fused_candidate_blocks,
 )
+from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_checkpoint import (
+    cached_native_selection,
+)
 from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_context_parallel import (
     CSA2CPCompressionLayout,
     build_csa2_cp_compression_layout,
@@ -949,6 +952,7 @@ class CSA2Indexer(MegatronModule):
         return indices.masked_fill(~scores.gather(-1, indices).isfinite(), -1).int()
 
     @torch.no_grad()
+    @cached_native_selection
     @component("indexer.streamed_score_selection")
     def _select_projected_chunks(
         self,

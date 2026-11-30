@@ -675,6 +675,9 @@ class TransformerConfig(ModelParallelConfig):
     across ranks. This adds a host rendezvous before each recomputed group.
     """
 
+    csa2_reuse_checkpoint_selection: bool = False
+    """For native V4.1 THD selection, retain integer results until that checkpoint replays."""
+
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
     choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
@@ -2621,6 +2624,13 @@ class TransformerConfig(ModelParallelConfig):
         ):
             raise ValueError('hybrid_recompute_sync is only supported by V4.1 HybridStack')
 
+        if self.csa2_reuse_checkpoint_selection and not (
+            self.experimental_attention_variant == 'dsv4_hybrid' and self.dsv4_version == 'v4.1'
+        ):
+            raise ValueError(
+                'csa2_reuse_checkpoint_selection is only supported by V4.1 HybridStack'
+            )
+
         if self.recompute_granularity is not None:
             if self.recompute_granularity not in ["full", "selective"]:
                 raise ValueError(
@@ -4332,6 +4342,23 @@ class TransformerConfig(ModelParallelConfig):
 
     def _validate_dsv41_config(self) -> None:
         """Validate V4.1 training relationships and supported kernels on the DSv4 path."""
+        if self.csa2_reuse_checkpoint_selection and (
+            self.recompute_granularity != 'full'
+            or self.recompute_method != 'uniform'
+            or self.dsa_kernel_backend != 'none'
+            or self.dsa_indexer_loss_coeff != 0
+            or self.fp8
+            or self.fp4
+            or self.quant_recipe is not None
+            or self.cuda_graph_impl != 'none'
+            or self.enable_cuda_graph
+            or self.dynamic_context_parallel
+            or self.virtual_pipeline_model_parallel_size is not None
+        ):
+            raise ValueError(
+                'csa2_reuse_checkpoint_selection requires static uniform full recompute '
+                'with native CSA2, no indexer loss or quantization, and no VPP or CUDA Graphs'
+            )
         if self.hybrid_recompute_sync and (
             self.recompute_granularity != 'full'
             or self.recompute_method != 'uniform'

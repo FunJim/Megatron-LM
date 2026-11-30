@@ -22,6 +22,9 @@ from megatron.core.pipeline_parallel.pipeline_payload import (
     PipelinePayloadFactory,
     PipelinePayloadSpec,
 )
+from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_checkpoint import (
+    checkpoint_selection_scope,
+)
 from megatron.core.transformer.hyper_connection import SinglePassMHCState
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -177,7 +180,11 @@ def checkpointed_hybrid_forward(
             tensors, output_restore[0] = working.save_for_recompute()
             return hidden, *tensors
 
-        return checkpoint_forward(forward) if use_checkpoint else forward, output_restore
+        if use_checkpoint:
+            if getattr(config, "csa2_reuse_checkpoint_selection", False):
+                forward = checkpoint_selection_scope(forward)
+            forward = checkpoint_forward(forward)
+        return forward, output_restore
 
     uniform = config.recompute_method == "uniform"
     count = config.recompute_num_layers
