@@ -1,11 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Strict C1 parity with real TE projections, native checkpoint and NCCL CP.
+"""Strict CSA2 recompute-selection parity with real TE projections, native checkpoint and NCCL CP.
 
-Run via torchrun with C1_TEST_CP_SIZE equal to 1, 2, 4 or 8. Exact
-verification requires C1_TEST_DETERMINISTIC=1, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
+Run via torchrun with CSA2_RECOMPUTE_SELECTION_TEST_CP_SIZE equal to 1, 2, 4 or 8. Exact
+verification requires CSA2_RECOMPUTE_SELECTION_TEST_DETERMINISTIC=1, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
 and CUBLAS_WORKSPACE_CONFIG=:4096:8. Default kernel repeatability is checked
-by leaving C1_TEST_DETERMINISTIC unset. Neither mode relaxes tolerances.
+by leaving CSA2_RECOMPUTE_SELECTION_TEST_DETERMINISTIC unset. Neither mode relaxes tolerances.
 No training loop, installed-package changes or fake adapters.
 """
 
@@ -35,16 +35,16 @@ from tests.unit_tests.transformer.experimental_attention_variant.test_dsv41 impo
 
 @pytest.fixture(scope="module")
 def selection_gpu_groups():
-    if "C1_TEST_CP_SIZE" not in os.environ:
-        pytest.skip("Explicit C1_TEST_CP_SIZE required for scoped GPU validation")
+    if "CSA2_RECOMPUTE_SELECTION_TEST_CP_SIZE" not in os.environ:
+        pytest.skip("Explicit CSA2_RECOMPUTE_SELECTION_TEST_CP_SIZE required for scoped GPU validation")
     if not torch.cuda.is_available() or not HAVE_TE:
-        pytest.skip("C1 real TE/NCCL verification requires CUDA and Transformer Engine")
-    cp_size = int(os.environ.get("C1_TEST_CP_SIZE", "1"))
+        pytest.skip("CSA2 recompute-selection real TE/NCCL verification requires CUDA and Transformer Engine")
+    cp_size = int(os.environ.get("CSA2_RECOMPUTE_SELECTION_TEST_CP_SIZE", "1"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     assert cp_size in (1, 2, 4, 8) and world_size % cp_size == 0
     deterministic = torch.are_deterministic_algorithms_enabled()
     try:
-        torch.use_deterministic_algorithms(os.environ.get("C1_TEST_DETERMINISTIC", "0") == "1")
+        torch.use_deterministic_algorithms(os.environ.get("CSA2_RECOMPUTE_SELECTION_TEST_DETERMINISTIC", "0") == "1")
         Utils.initialize_model_parallel(context_parallel_size=cp_size)
         model_parallel_cuda_manual_seed(1407)
         yield ProcessGroupCollection.use_mpu_process_groups()

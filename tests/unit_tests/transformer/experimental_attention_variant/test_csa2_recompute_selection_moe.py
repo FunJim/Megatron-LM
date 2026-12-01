@@ -681,7 +681,7 @@ def _real_moe_pipeline_snapshot(monkeypatch, attention, mode, method, dtype, gro
 
 
 @pytest.mark.skipif(
-    os.environ.get("C1_RUN_MOE_GPU") != "1", reason="Explicit C1_RUN_MOE_GPU=1 required"
+    os.environ.get("CSA2_RECOMPUTE_SELECTION_RUN_MOE_GPU") != "1", reason="Explicit CSA2_RECOMPUTE_SELECTION_RUN_MOE_GPU=1 required"
 )
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Real MoE CP2/PP2/EP2 requires CUDA")
 @pytest.mark.parametrize("method", ["uniform", "block"])

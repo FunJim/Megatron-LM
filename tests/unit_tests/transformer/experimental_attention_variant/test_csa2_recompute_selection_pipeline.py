@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Scoped strict C1 comparison through real CP2/PP2 schedules and NCCL payloads.
+"""Scoped strict CSA2 recompute-selection comparison through real CP2/PP2 schedules and NCCL payloads.
 
 VPP2 exercises overlap/warmup; noninterleaved PP2 exercises the supported
 uniform-full Gloo replay rendezvous. Native and real TE attention projections
@@ -86,15 +86,15 @@ def _assert_exact(actual, expected, path="snapshot"):
 
 
 @pytest.mark.skipif(
-    os.environ.get("C1_RUN_PIPELINE") != "1", reason="Explicit C1_RUN_PIPELINE=1 required"
+    os.environ.get("CSA2_RECOMPUTE_SELECTION_RUN_PIPELINE") != "1", reason="Explicit CSA2_RECOMPUTE_SELECTION_RUN_PIPELINE=1 required"
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("coefficient", [0.0, 0.3], ids=["aux-off", "aux-on"])
 @pytest.mark.parametrize("case", ["vpp-uniform-overlap", "vpp-block-overlap", "pp-uniform-sync"])
-def test_c1_cp_pp_vpp_full_checkpoint_smoke(
+def test_cp_pp_vpp_full_checkpoint_smoke(
     pipeline_attention, loss_tracker, monkeypatch, cpu_checkpoint_rng, case, dtype, coefficient
 ):
-    mode = os.environ.get("C1_PIPELINE_MODE", "all")
+    mode = os.environ.get("CSA2_RECOMPUTE_SELECTION_PIPELINE_MODE", "all")
     modes = ("off", "observe", "replay") if mode == "all" else (mode,)
     assert all(value in ("off", "observe", "replay") for value in modes)
     if mode in ("observe", "replay"):
@@ -148,7 +148,7 @@ def test_c1_cp_pp_vpp_full_checkpoint_smoke(
     monkeypatch.setattr(SelectionCheckpoint, "select", select)
     monkeypatch.setattr(CSA2Indexer, "forward_with_scores", score)
     deterministic = torch.are_deterministic_algorithms_enabled()
-    torch.use_deterministic_algorithms(os.environ.get("C1_TEST_DETERMINISTIC", "0") == "1")
+    torch.use_deterministic_algorithms(os.environ.get("CSA2_RECOMPUTE_SELECTION_TEST_DETERMINISTIC", "0") == "1")
     expected, expected_calls, expected_total_calls = None, None, None
     faulthandler.dump_traceback_later(90, file=sys.stderr)
     try:

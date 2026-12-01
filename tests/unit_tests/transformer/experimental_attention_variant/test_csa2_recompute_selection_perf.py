@@ -1,11 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Opt-in production-geometry C1 selection/checkpoint microbenchmark.
+"""Opt-in production-geometry CSA2 recompute-selection/checkpoint microbenchmark.
 
 Projected BF16 inputs and CP16 metadata are synthetic. The real CSA2 shared
 selection hook and native checkpoint run; TE projections, attention, CP
 collectives and a complete training step are deliberately outside this timer.
-Run with C1_RUN_PERF=1 and -s. No absolute performance acceptance thresholds.
+Run with CSA2_RECOMPUTE_SELECTION_RUN_PERF=1 and -s. No absolute performance acceptance thresholds.
 """
 
 import json
@@ -57,7 +57,7 @@ class _ProjectedSelectionLayer(torch.nn.Module):
         return hidden * factor + kv.mean() * 1e-8
 
 
-@pytest.mark.skipif(os.environ.get("C1_RUN_PERF") != "1", reason="Explicit C1_RUN_PERF=1 required")
+@pytest.mark.skipif(os.environ.get("CSA2_RECOMPUTE_SELECTION_RUN_PERF") != "1", reason="Explicit CSA2_RECOMPUTE_SELECTION_RUN_PERF=1 required")
 def test_production_geometry_selection_checkpoint_benchmark(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("H200/CUDA benchmark")
@@ -233,4 +233,4 @@ def test_production_geometry_selection_checkpoint_benchmark(monkeypatch):
         "samples": samples,
         "medians": summaries,
     }
-    print("C1_PERF_RESULT=" + json.dumps(report, sort_keys=True), flush=True)
+    print("CSA2_RECOMPUTE_SELECTION_PERF_RESULT=" + json.dumps(report, sort_keys=True), flush=True)
