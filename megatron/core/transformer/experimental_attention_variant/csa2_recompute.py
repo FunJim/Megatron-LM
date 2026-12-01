@@ -398,6 +398,7 @@ def _selection_provenance(module, state, x, qr, candidates):
         module.indexer.use_fused_kernels,
         os.getenv("MCORE_CSA2_INDEXER_FUSION", "0"),
         os.getenv("MCORE_CSA2_INDEXER_SORT_ROWS"),
+        os.getenv("MCORE_CSA2_CANDIDATE_SCORING", "0"),
         _module_versions(module.indexer),
         (
             None

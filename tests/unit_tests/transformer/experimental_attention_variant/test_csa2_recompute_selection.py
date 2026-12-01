@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from megatron.core.tensor_parallel import random as checkpoint_runtime
+from megatron.core.transformer.experimental_attention_variant import csa2 as indexer_runtime
 from megatron.core.transformer.experimental_attention_variant import csa2_recompute as runtime
 from megatron.core.transformer.experimental_attention_variant.csa2 import (
     CompressedSparseAttention2,
@@ -270,6 +271,7 @@ def _probe():
         "geometry",
         "source",
         "fusion",
+        "candidate_scoring",
         "parameters",
         "missing",
         "schema",
@@ -299,6 +301,11 @@ def test_selection_provenance_hard_error_and_cleanup(monkeypatch, fault):
         state.kv_source_layer += 1
     elif fault == "fusion":
         monkeypatch.setenv("MCORE_CSA2_INDEXER_FUSION", "1")
+    elif fault == "candidate_scoring":
+        monkeypatch.setenv(
+            "MCORE_CSA2_CANDIDATE_SCORING",
+            "0" if runtime.os.getenv("MCORE_CSA2_CANDIDATE_SCORING", "0") == "1" else "1",
+        )
     elif fault == "parameters":
         with torch.no_grad():
             module.indexer.weight.add_(1)
@@ -513,6 +520,37 @@ def test_native_pointwise_fusion_remains_cache_eligible(monkeypatch, native_atte
     )
     assert_exact(actual, expected)
     assert owners and enabled["selection"] < off["selection"]
+
+
+@pytest.mark.usefixtures("cpu_checkpoint_rng")
+@pytest.mark.parametrize("mode", ["off", "observe", "replay"])
+@pytest.mark.parametrize("layout", ["sbhd", "thd"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("coefficient", [0.0, 0.3])
+def test_candidate_scoring_keeps_real_wrapper_and_all_gradients(
+    monkeypatch, native_attention, mode, layout, dtype, coefficient
+):
+    kwargs = dict(dtype=dtype, layout=layout, coefficient=coefficient)
+    monkeypatch.setenv("MCORE_CSA2_CANDIDATE_SCORING", "0")
+    expected, _, _ = run_selection_case(monkeypatch, native_attention, mode, **kwargs)
+    successful = []
+    original = indexer_runtime.candidate_projected_scores
+
+    def candidate_scores(*args, **kw):
+        assert args[6] == 1, "Ratio-2 selection must never enter candidate scoring"
+        result = original(*args, **kw)
+        if result is not None and result.numel():
+            successful.append(result.shape)
+        return result
+
+    monkeypatch.setattr(indexer_runtime, "candidate_projected_scores", candidate_scores)
+    monkeypatch.setenv("MCORE_CSA2_CANDIDATE_SCORING", "1")
+    actual, _, _ = run_selection_case(monkeypatch, native_attention, mode, **kwargs)
+    assert_exact(actual, expected)
+    if coefficient == 0.0 and dtype == torch.bfloat16:
+        assert successful, "Expected actual native BF16 candidate scoring, not a dense fallback"
+    if dtype == torch.float32:
+        assert not successful
 
 
 def _probe_layouts(state):
