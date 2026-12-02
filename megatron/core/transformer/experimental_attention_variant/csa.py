@@ -716,14 +716,23 @@ def _unfused_compressed_sparse_attn(
         rows, safe_indices.shape[-1], hn
     )
 
-    q_f = q_flat.float()
+    output = _gathered_sparse_attention(
+        q_flat, kv_gathered, attn_sink, global_indices, softmax_scale
+    )
+    if is_thd:
+        return output.reshape(rows, np_ * hn)
+    return output.reshape(b, sq, np_ * hn).permute(1, 0, 2).contiguous()
+
+
+def _gathered_sparse_attention(query, kv_gathered, attn_sink, indices, softmax_scale):
+    q_f = query.float()
     kv_g = kv_gathered.float()
     scores = torch.einsum("inh,ikh->ink", q_f, kv_g) * softmax_scale  # (rows, np, topk)
 
-    invalid_mask = (global_indices < 0).unsqueeze(1)  # (rows, 1, topk)
+    invalid_mask = (indices < 0).unsqueeze(1)  # (rows, 1, topk)
     scores = scores.masked_fill(invalid_mask, float("-inf"))
 
-    sink = attn_sink.view(1, np_, 1).float()
+    sink = attn_sink.view(1, query.shape[1], 1).float()
     scores_max = scores.max(dim=-1, keepdim=True).values
     scores_max = torch.max(scores_max, sink)
 
@@ -731,21 +740,16 @@ def _unfused_compressed_sparse_attn(
     exp_sink = torch.exp(sink - scores_max)
     attn_weights = exp_scores / (exp_scores.sum(dim=-1, keepdim=True) + exp_sink)
 
-    output = torch.einsum("ink,ikh->inh", attn_weights, kv_g)
-    output = output.to(query.dtype)
-
-    # ----------- Layout-specific output reshape ---------------------------
-    if is_thd:
-        return output.reshape(rows, np_ * hn)
-    return output.reshape(b, sq, np_ * hn).permute(1, 0, 2).contiguous()
+    return torch.einsum("ink,ikh->inh", attn_weights, kv_g).to(query.dtype)
 
 
 class _ChunkedSparseAttention(torch.autograd.Function):
     """Bound THD intermediates and recompute query chunks during backward."""
 
     @staticmethod
-    def forward(ctx, query, kv, sink, indices, scale, chunk_size):
+    def forward(ctx, query, kv, sink, indices, scale, chunk_size, direct_kv_accum):
         ctx.nvtx_execution = capture_execution()
+        ctx.direct_kv_accum = direct_kv_accum
         ctx.save_for_backward(query, kv, sink, indices)
         ctx.scale = scale
         ctx.chunk_size = chunk_size
@@ -764,22 +768,39 @@ class _ChunkedSparseAttention(torch.autograd.Function):
         query_grad = torch.empty_like(query)
         kv_grad = torch.zeros_like(kv, dtype=torch.float32)
         sink_grad = torch.zeros_like(sink, dtype=torch.float32)
+        direct = ctx.direct_kv_accum and not torch.are_deterministic_algorithms_enabled()
         for start in range(0, query.shape[0], ctx.chunk_size):
             end = min(start + ctx.chunk_size, query.shape[0])
+            idx = indices[start:end]
             with torch.enable_grad():
                 q = query[start:end].detach().requires_grad_()
-                k = kv.detach().requires_grad_()
                 s = sink.detach().requires_grad_()
                 with execution_phase("backward_recompute", ctx.nvtx_execution):
                     with forward_range("attention.native_chunk_recompute"):
-                        output = _unfused_compressed_sparse_attn(q, k, s, indices[start:end], ctx.scale)
+                        if direct:
+                            safe = idx.clamp(min=0).long().reshape(-1)
+                            # Differentiate only the gathered rows, not a full KV buffer.
+                            k = (
+                                kv.detach()
+                                .index_select(0, safe)
+                                .view(end - start, idx.shape[-1], kv.shape[-1])
+                                .requires_grad_()
+                            )
+                            output = _gathered_sparse_attention(q, k, s, idx, ctx.scale).flatten(1)
+                        else:
+                            k = kv.detach().requires_grad_()
+                            output = _unfused_compressed_sparse_attn(q, k, s, idx, ctx.scale)
                 with backward_scope(output), forward_range("attention.native_chunk_autograd"):
                     dq, dk, ds = torch.autograd.grad(output, (q, k, s), grad_output[start:end])
             query_grad[start:end] = dq
-            kv_grad.add_(dk.float())
+            if direct:
+                with forward_range("attention.native_direct_kv_accum"):
+                    kv_grad.index_add_(0, safe, dk.reshape(-1, kv.shape[-1]))
+            else:
+                kv_grad.add_(dk.float())
             sink_grad.add_(ds.float())
             del q, k, s, output, dq, dk, ds
-        return query_grad, kv_grad.to(kv.dtype), sink_grad.to(sink.dtype), None, None, None
+        return query_grad, kv_grad.to(kv.dtype), sink_grad.to(sink.dtype), None, None, None, None
 
 
 def unfused_compressed_sparse_attn(
@@ -790,17 +811,31 @@ def unfused_compressed_sparse_attn(
     softmax_scale: float,
     *,
     query_chunk_size: int = 0,
+    direct_kv_accum: bool = False,
 ) -> torch.Tensor:
     """Compute reference sparse attention, optionally bounding packed query intermediates.
 
     A zero chunk size preserves the unchunked path. Chunking supports first-order
     training gradients; SBHD and short THD inputs use the ordinary autograd path.
+    Direct accumulation is restricted to large, contiguous FP32 CUDA KV buffers
+    outside deterministic mode; repeated indices can change summation order.
     """
     if query_chunk_size < 0:
         raise ValueError('query_chunk_size must be nonnegative')
     if query.ndim == 3 and query_chunk_size and query.shape[0] > query_chunk_size:
+        direct = (
+            direct_kv_accum
+            and kv_full.is_cuda
+            and kv_full.ndim == 2
+            and kv_full.dtype == torch.float32
+            and kv_full.is_contiguous()
+            and topk_indices.ndim == 2
+            and 0 < topk_indices.shape[-1]
+            and kv_full.shape[0] >= max(32768, query_chunk_size * topk_indices.shape[-1])
+            and not torch.are_deterministic_algorithms_enabled()
+        )
         return _ChunkedSparseAttention.apply(
-            query, kv_full, attn_sink, topk_indices, softmax_scale, query_chunk_size
+            query, kv_full, attn_sink, topk_indices, softmax_scale, query_chunk_size, direct
         )
     return _unfused_compressed_sparse_attn(query, kv_full, attn_sink, topk_indices, softmax_scale)
 
