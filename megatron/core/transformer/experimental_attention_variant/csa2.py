@@ -21,7 +21,11 @@ from torch import nn
 
 from megatron.core.component_nvtx import component, forward_range, host_scope
 from megatron.core.fusions.fused_csa2_indexer import (
-    indexer_fusion_enabled, indexer_sort_rows, relu_weight_sum,
+    candidate_projected_scores,
+    candidate_scoring_enabled,
+    indexer_fusion_enabled,
+    indexer_sort_rows,
+    relu_weight_sum,
 )
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -847,8 +851,24 @@ class CSA2Indexer(MegatronModule):
         candidates: CSA2CandidateBlocks | torch.Tensor | None = None,
         thd_layout: CSA2THDLayout | None = None,
         compressed_layout: CSA2THDCompressionLayout | None = None,
+        candidate_scoring: bool = False,
     ) -> torch.Tensor:
-        """Native masked scores for supervision and candidate selection."""
+        """Keep native supervision; optionally score eligible candidate columns only."""
+        if candidate_scoring and self.compress_ratio == 1 and isinstance(candidates, CSA2CandidateBlocks):
+            sparse_scores = candidate_projected_scores(
+                q,
+                k,
+                weights,
+                candidates.indices,
+                candidates.lengths,
+                candidates.block_size,
+                self.compress_ratio,
+                getattr(self.config, "csa_query_chunk_size", 0),
+                thd_layout=thd_layout,
+                compressed_layout=compressed_layout,
+            )
+            if sparse_scores is not None:
+                return sparse_scores
         if isinstance(candidates, CSA2CandidateBlocks):
             candidates = candidates.to_mask(
                 k.shape[0], thd_layout=thd_layout, compressed_layout=compressed_layout
@@ -981,10 +1001,13 @@ class CSA2Indexer(MegatronModule):
         thd_layout: CSA2THDLayout,
         compressed_layout: CSA2THDCompressionLayout,
         return_candidates: bool,
+        candidate_scoring: bool = False,
     ) -> tuple[torch.Tensor, CSA2CandidateBlocks | None]:
         """Select native THD rows without retaining the full query/key score matrix."""
         chunk_size = self.config.csa_query_chunk_size
-        score_keys = k.float() if indexer_fusion_enabled() else k
+        candidate_scoring = candidate_scoring and self.compress_ratio == 1
+        # Preserve BF16 provenance; the candidate kernel converts only selected keys.
+        score_keys = k.float() if indexer_fusion_enabled() and not candidate_scoring else k
         indices = torch.empty(
             (q.shape[0], min(self.topk, k.shape[0])), dtype=torch.int32, device=q.device
         )
@@ -1014,6 +1037,7 @@ class CSA2Indexer(MegatronModule):
                 candidates=chunk_candidates,
                 thd_layout=layout,
                 compressed_layout=compressed_layout,
+                candidate_scoring=candidate_scoring,
             )
             indices[start:end].copy_(self.select_indices(scores))
             if return_candidates:
@@ -1262,6 +1286,16 @@ class CSA2Indexer(MegatronModule):
         consumes graph-connected projections through ``return_loss_inputs``;
         ``return_scores`` explicitly requests the native reference scores.
         """
+        candidate_scoring = (
+            candidate_scoring_enabled()
+            and self.compress_ratio == 1
+            and not self.use_fused_kernels
+            and self.precision == "bf16"
+            and not torch.is_grad_enabled()
+            and not return_scores
+            and not return_loss_inputs
+            and isinstance(candidates, CSA2CandidateBlocks)
+        )
         if self.precision == "mxfp8" and not self.use_fused_kernels:
             raise ValueError("CSA2 MXFP8 selection requires the fused indexer backend")
         if return_scores and return_loss_inputs:
@@ -1301,7 +1335,9 @@ class CSA2Indexer(MegatronModule):
         if return_scores or (
             native_selection and self.precision == "bf16" and not chunked_selection
         ):
-            scores = self._score_projected(q, k, weights, **score_kwargs)
+            scores = self._score_projected(
+                q, k, weights, **score_kwargs, candidate_scoring=candidate_scoring
+            )
         # Prepare while the projection graph is enabled. Selection reads these
         # same tensors under no_grad; supervised consumers retain the K owner edge.
         inputs = (
@@ -1331,6 +1367,7 @@ class CSA2Indexer(MegatronModule):
                     thd_layout=thd_layout,
                     compressed_layout=compressed_layout,
                     return_candidates=return_candidates,
+                    candidate_scoring=candidate_scoring,
                 )
             else:
                 indices = self.select_indices(selection_scores)

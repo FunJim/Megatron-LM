@@ -42,7 +42,16 @@ def cached_native_selection(select: _F) -> _F:
 
     @wraps(select)
     def wrapped(
-        indexer, q, k, weights, *, candidates, thd_layout, compressed_layout, return_candidates
+        indexer,
+        q,
+        k,
+        weights,
+        *,
+        candidates,
+        thd_layout,
+        compressed_layout,
+        return_candidates,
+        candidate_scoring=False,
     ):
         scope = _scope.get()
         # Inference tensors lack a mutation counter. Our cache is for training.
@@ -56,6 +65,7 @@ def cached_native_selection(select: _F) -> _F:
                 thd_layout=thd_layout,
                 compressed_layout=compressed_layout,
                 return_candidates=return_candidates,
+                candidate_scoring=candidate_scoring,
             )
         replay, selections = scope
         geometry = (
@@ -70,6 +80,7 @@ def cached_native_selection(select: _F) -> _F:
             thd_layout.cu_seqlens.shape,
             compressed_layout.ratio,
             return_candidates,
+            candidate_scoring,
         )
         if replay:
             entry = selections.pop(indexer, None)
@@ -88,6 +99,7 @@ def cached_native_selection(select: _F) -> _F:
             thd_layout=thd_layout,
             compressed_layout=compressed_layout,
             return_candidates=return_candidates,
+            candidate_scoring=candidate_scoring,
         )
         if not replay:
             tensors = _selected_tensors(result)
