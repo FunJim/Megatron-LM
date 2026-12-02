@@ -455,3 +455,178 @@ def test_candidate_cuda_projected_scores_and_complete_indices_are_exact(monkeypa
         torch.cuda.synchronize()
     assert torch.equal(actual, expected), "IEEE FP32 candidate scores must be exact"
     assert torch.equal(model.select_indices(actual), model.select_indices(expected))
+
+
+@pytest.mark.parametrize(
+    'var,switch',
+    [
+        ('MCORE_CSA2_FULL_CAUSAL_PREFIX', scoring.full_causal_prefix_enabled),
+        ('MCORE_CSA2_STABLE_TOPK', scoring.stable_topk_enabled),
+        ('MCORE_CSA2_SPARSE_KV_ACCUM', scoring.sparse_kv_accum_enabled),
+    ],
+)
+def test_native_train_switches_are_opt_in_and_strict(monkeypatch, var, switch):
+    monkeypatch.delenv(var, raising=False)
+    assert not switch()
+    monkeypatch.setenv(var, '1')
+    assert switch()
+    monkeypatch.setenv(var, 'true')
+    with pytest.raises(ValueError, match=var):
+        switch()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('columns', [513, 8192, 65536, 130976])
+def test_stable_topk_exact_ties_and_nan_fallback(monkeypatch, columns):
+    torch.manual_seed(507)
+    model = SimpleNamespace(config=SimpleNamespace(csa_query_chunk_size=3), topk=512)
+    scores = torch.randint(-2, 3, (7, columns), device='cuda').float()
+    scores[0] = 0
+    scores[0, ::2] = -0.0
+    scores[1] = -torch.inf
+    scores[2, ::19] = torch.inf
+    scores[3, ::7] = torch.tensor([1], dtype=torch.int32, device='cuda').view(torch.float32)[0]
+    with torch.no_grad():
+        fast = scoring.maybe_stable_topk(scores, model.topk)
+        assert (fast is not None) == (columns >= 8192)
+        monkeypatch.setenv('MCORE_CSA2_STABLE_TOPK', '0')
+        expected = CSA2Indexer.select_indices(model, scores)
+        monkeypatch.setenv('MCORE_CSA2_STABLE_TOPK', '1')
+        assert torch.equal(CSA2Indexer.select_indices(model, scores), expected)
+        assert torch.equal(expected[0], torch.arange(512, device='cuda', dtype=torch.int32))
+        bits = torch.tensor([0x7FC00123, -4194013, 0x7F800001], device='cuda', dtype=torch.int32)
+        scores[3, :3] = bits.view(torch.float32)
+        assert scoring.maybe_stable_topk(scores, model.topk) is None
+        expected = scores.argsort(dim=-1, descending=True, stable=True)[..., :512].sort(-1).values
+        expected = expected.masked_fill(~scores.gather(-1, expected).isfinite(), -1).int()
+        assert torch.equal(CSA2Indexer.select_indices(model, scores), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('ratio', [1, 2])
+def test_full_causal_prefix_keeps_scores_and_candidate_blocks_exact(monkeypatch, ratio):
+    torch.manual_seed(211)
+    model = _indexer(ratio)
+    model.n_heads, model.head_dim, model.topk = 32, 128, 512
+    model.config.csa_query_chunk_size = 16
+    layout = _layout([1021, 0, 19897], [1027, 0, 19997], tail=32)
+    layout = replace(
+        layout,
+        **{
+            name: getattr(layout, name).cuda()
+            for name in (
+                'sequence_ids',
+                'position_ids',
+                'valid_tokens',
+                'cu_seqlens',
+                'cu_seqlens_padded',
+            )
+        },
+    )
+    compressed = layout.for_compression(ratio)
+    # Represent CP partition geometry without introducing another process group.
+    layout = replace(
+        layout,
+        total_tokens=32,
+        cp_size=layout.total_tokens // 32,
+        sequence_ids=layout.sequence_ids[:32],
+        position_ids=layout.position_ids[:32],
+        valid_tokens=layout.valid_tokens[:32],
+    )
+    assert layout.global_total_tokens == compressed.total_tokens
+    q = torch.randn(32, 32, 128, device='cuda', dtype=torch.bfloat16)
+    k = torch.randn(compressed.capacity, 128, device='cuda', dtype=torch.bfloat16)
+    w = torch.randn(32, 32, device='cuda', dtype=torch.bfloat16)
+    monkeypatch.setenv('MCORE_CSA2_INDEXER_FUSION', '1')
+    prior = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision('highest')
+    kwargs = dict(
+        candidates=None, thd_layout=layout, compressed_layout=compressed, return_candidates=True
+    )
+    try:
+        monkeypatch.setenv('MCORE_CSA2_FULL_CAUSAL_PREFIX', '0')
+        expected, expected_blocks = model._select_projected_chunks(q, k, w, **kwargs)
+        monkeypatch.setenv('MCORE_CSA2_FULL_CAUSAL_PREFIX', '1')
+        with patch.object(torch, 'einsum', wraps=torch.einsum) as dot:
+            actual, actual_blocks = model._select_projected_chunks(q, k, w, **kwargs)
+        assert len(dot.call_args_list) == 2
+        assert all(call.args[2].shape[0] < k.shape[0] for call in dot.call_args_list)
+        assert torch.equal(actual, expected)
+        assert torch.equal(actual_blocks.indices, expected_blocks.indices)
+        assert torch.equal(actual_blocks.lengths, expected_blocks.lengths)
+        with torch.no_grad():
+            kwargs.pop('return_candidates')
+            full = model._score_projected(q, k, w, **kwargs)
+            cropped = model._score_projected(q, k, w, causal_query_end=32, **kwargs)
+            assert torch.equal(full, cropped)
+        model.owns_k = False
+        with patch.object(torch, 'einsum', wraps=torch.einsum) as dot:
+            model._select_projected_chunks(q, k, w, **kwargs, return_candidates=False)
+        assert all(call.args[2].shape[0] == k.shape[0] for call in dot.call_args_list)
+    finally:
+        torch.set_float32_matmul_precision(prior)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize(
+    'deterministic,kv_dtype,capacity,enabled',
+    [
+        (False, torch.float32, 65536, True),
+        (True, torch.float32, 65536, False),
+        (False, torch.bfloat16, 65536, True),
+        (False, torch.float32, 1024, False),
+    ],
+)
+def test_csa2_sparse_kv_accum_dispatch_and_grads(
+    monkeypatch, deterministic, kv_dtype, capacity, enabled
+):
+    from megatron.core.transformer.experimental_attention_variant import csa
+
+    torch.manual_seed(938)
+    q = torch.randn(35, 4, 64, device='cuda', dtype=torch.bfloat16)
+    kv = torch.randn(capacity, 64, device='cuda', dtype=kv_dtype)
+    sink = torch.randn(4, device='cuda')
+    idx = torch.randint(capacity, (35, 24), dtype=torch.int32, device='cuda')
+    idx[0] = -1
+    idx[:, 1:9] = 16
+    scale = 64**-0.5
+    model = SimpleNamespace(
+        compress_ratio=0,
+        attn_sink=sink,
+        softmax_scale=scale,
+        config=SimpleNamespace(csa_query_chunk_size=16),
+    )
+
+    def run(on):
+        monkeypatch.setenv('MCORE_CSA2_SPARSE_KV_ACCUM', str(int(on)))
+        a, b, s = [x.detach().requires_grad_() for x in (q, kv, sink)]
+        model.attn_sink = s
+        with patch.object(
+            csa, '_gathered_sparse_attention', wraps=csa._gathered_sparse_attention
+        ) as core:
+            y, _ = runtime.CompressedSparseAttention2._forward_unfused(
+                model, a, b, idx, None, None, None, False
+            )
+            loss = y.float().square().mean()
+            # The regular forward and recompute both use the same math helper.
+            # Only direct recompute consumes a fresh gathered KV leaf.
+            g = torch.autograd.grad(loss, (a, b, s))
+            did_accum = any(
+                call.args[1].requires_grad and call.args[1].is_leaf for call in core.call_args_list
+            )
+        return y, loss, g, did_accum
+
+    prior = torch.are_deterministic_algorithms_enabled()
+    prior_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    monkeypatch.setenv('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+    torch.use_deterministic_algorithms(deterministic)
+    try:
+        ref, loss, expected, native = run(False)
+        out, result, actual, got = run(True)
+        assert not native and got == enabled
+        assert torch.equal(out, ref) and torch.equal(result, loss)
+        assert torch.equal(actual[0], expected[0]) and torch.equal(actual[2], expected[2])
+        delta = (actual[1].float() - expected[1].float()).norm()
+        assert delta <= 3e-5 * expected[1].float().norm()
+    finally:
+        torch.use_deterministic_algorithms(prior, warn_only=prior_warn)

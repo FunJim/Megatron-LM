@@ -342,6 +342,65 @@ if triton is not None:
         # Invalid slots never issue a store, so cannot alias a valid physical key.
         tl.store(scores + row * KEY_COUNT + physical, value, valid)
 
+    @triton.jit(do_not_specialize=["columns", "elements", "shift"])
+    def _stable_topk_keys(scores, keys, columns, elements, shift, BLOCK: tl.constexpr):
+        offset = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+        bits = tl.load(scores + offset, offset < elements, other=0).to(tl.uint32, bitcast=True)
+        # Canonicalize only signed zero; integer comparisons preserve subnormals.
+        bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits).to(tl.uint32)
+        ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
+        key = (ordered.to(tl.int64) << shift) + (columns - 1 - offset % columns)
+        tl.store(keys + offset, key, offset < elements)
+
+
+def _opt_in(name: str) -> bool:
+    value = os.environ.get(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+def full_causal_prefix_enabled() -> bool:
+    """Enable causal column pruning on native packed Full selection only."""
+    return _opt_in("MCORE_CSA2_FULL_CAUSAL_PREFIX")
+
+
+def stable_topk_enabled() -> bool:
+    """Enable exact stable token selection with native fallback."""
+    return _opt_in("MCORE_CSA2_STABLE_TOPK")
+
+
+def sparse_kv_accum_enabled() -> bool:
+    """Enable direct FP32 KV gradient accumulation for eligible CSA2 attention."""
+    return _opt_in("MCORE_CSA2_SPARSE_KV_ACCUM")
+
+
+def maybe_stable_topk(scores: torch.Tensor, width: int) -> torch.Tensor | None:
+    """Return the unsorted stable selection, or let the caller run native sort."""
+    columns = scores.shape[-1]
+    if (
+        triton is None
+        or not scores.is_cuda
+        or scores.dtype != torch.float32
+        or not scores.is_contiguous()
+        or not scores.numel()
+        or columns < 8192
+        or not 0 < width < columns
+        or (columns - 1).bit_length() > 30
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    # Native CUDA sorts can distinguish NaN payloads. Preserve their behavior
+    # rather than assigning a synthetic rank, including for mixed-sign NaNs.
+    if scores.isnan().any().item():
+        return None
+    keys = torch.empty_like(scores, dtype=torch.int64)
+    _stable_topk_keys[(triton.cdiv(scores.numel(), 1024),)](
+        scores, keys, columns, scores.numel(), (columns - 1).bit_length(), 1024
+    )
+    return keys.topk(width, dim=-1, sorted=False).indices
+
 
 def indexer_fusion_enabled() -> bool:
     value = os.environ.get("MCORE_CSA2_INDEXER_FUSION", "0")
