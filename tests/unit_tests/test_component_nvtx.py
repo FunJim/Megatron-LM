@@ -386,6 +386,7 @@ class ComponentNvtxTests(unittest.TestCase):
         tree = ast.parse(path.read_text())
         wanted = {
             "_unfused_compressed_sparse_attn",
+            "_gathered_sparse_attention",
             "_ChunkedSparseAttention",
             "unfused_compressed_sparse_attn",
         }

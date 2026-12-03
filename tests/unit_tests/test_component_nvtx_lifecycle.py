@@ -9,8 +9,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
 import test_component_nvtx as fixtures
+import torch
 
 
 def load_mhc(helper):
@@ -145,7 +145,11 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.nvtx._node_contexts, {})
 
     def test_actual_stable_topk_keeps_ties_nonfinite_and_input_immutable(self):
-        from megatron.core.fusions.fused_csa2_indexer import indexer_sort_rows
+        from megatron.core.fusions.fused_csa2_indexer import (
+            indexer_sort_rows,
+            maybe_stable_topk,
+            stable_topk_enabled,
+        )
 
         path = fixtures.ROOT / "megatron/core/transformer/experimental_attention_variant/csa2.py"
         tree = ast.parse(path.read_text())
@@ -162,6 +166,8 @@ class LifecycleTests(unittest.TestCase):
                 "torch": torch,
                 "host_scope": helper.host_scope,
                 "indexer_sort_rows": indexer_sort_rows,
+                "maybe_stable_topk": maybe_stable_topk,
+                "stable_topk_enabled": stable_topk_enabled,
             }
             exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
             holder = SimpleNamespace(config=SimpleNamespace(csa_query_chunk_size=1), topk=3)
