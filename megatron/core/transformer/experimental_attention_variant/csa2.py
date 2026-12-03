@@ -19,7 +19,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from megatron.core.component_nvtx import component, forward_range
+from megatron.core.component_nvtx import component, forward_range, host_scope
+from megatron.core.fusions.fused_csa2_indexer import (
+    candidate_projected_scores,
+    candidate_scoring_enabled,
+    full_causal_prefix_enabled,
+    indexer_fusion_enabled,
+    indexer_sort_rows,
+    maybe_stable_topk,
+    relu_weight_sum,
+    sparse_kv_accum_enabled,
+    stable_topk_enabled,
+)
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -834,6 +845,7 @@ class CSA2Indexer(MegatronModule):
         weights, _ = self.linear_weights_proj(x)
         return q, indexer_k, weights
 
+    @host_scope("indexer.score")
     def _score_projected(
         self,
         q: torch.Tensor,
@@ -843,40 +855,91 @@ class CSA2Indexer(MegatronModule):
         candidates: CSA2CandidateBlocks | torch.Tensor | None = None,
         thd_layout: CSA2THDLayout | None = None,
         compressed_layout: CSA2THDCompressionLayout | None = None,
+        candidate_scoring: bool = False,
+        causal_query_end: int | None = None,
     ) -> torch.Tensor:
-        """Native masked scores for supervision and candidate selection."""
+        """Score projected keys, preserving the full physical width and native mask."""
+        if candidate_scoring and self.compress_ratio == 1 and isinstance(candidates, CSA2CandidateBlocks):
+            sparse_scores = candidate_projected_scores(
+                q,
+                k,
+                weights,
+                candidates.indices,
+                candidates.lengths,
+                candidates.block_size,
+                self.compress_ratio,
+                getattr(self.config, "csa_query_chunk_size", 0),
+                thd_layout=thd_layout,
+                compressed_layout=compressed_layout,
+            )
+            if sparse_scores is not None:
+                return sparse_scores
         if isinstance(candidates, CSA2CandidateBlocks):
             candidates = candidates.to_mask(
                 k.shape[0], thd_layout=thd_layout, compressed_layout=compressed_layout
             )
         scaled_weights = weights.float() * (self.head_dim**-0.5 * self.n_heads**-0.5)
+        optimize = indexer_fusion_enabled() and not torch.is_grad_enabled()
         if thd_layout is not None:
+            physical_width = k.shape[0]
+            width = physical_width
+            if (
+                causal_query_end is not None
+                and candidates is None
+                and q.is_cuda
+                and not torch.is_grad_enabled()
+                and not torch.is_autocast_enabled('cuda')
+                and torch.get_float32_matmul_precision() == "highest"
+                and self.compress_ratio in (1, 2)
+                and physical_width >= 8192
+            ):
+                # Each prior packed segment contributes floor(length / ratio)
+                # groups. The sum of these floors plus the current visible groups
+                # cannot exceed floor(global exclusive query end / ratio).
+                upper = causal_query_end // self.compress_ratio
+                width = min(physical_width, max(256, ((upper + 255) // 256) * 256))
+                k = k[:width]
             chunk_size = getattr(self.config, 'csa_query_chunk_size', 0)
             if chunk_size > 0 and not torch.is_grad_enabled():
                 scores = q.new_empty((q.shape[0], k.shape[0]), dtype=torch.float32)
                 k_float = k.float()
                 for start in range(0, q.shape[0], chunk_size):
                     end = min(start + chunk_size, q.shape[0])
-                    chunk = torch.einsum("thd,cd->thc", q[start:end].float(), k_float).relu()
-                    scores[start:end] = (chunk * scaled_weights[start:end].unsqueeze(-1)).sum(dim=1)
+                    if optimize:
+                        chunk = torch.einsum("thd,cd->thc", q[start:end].float(), k_float)
+                        scores[start:end] = relu_weight_sum(chunk, scaled_weights[start:end], 1)
+                    else:
+                        chunk = torch.einsum("thd,cd->thc", q[start:end].float(), k_float).relu()
+                        scores[start:end] = (chunk * scaled_weights[start:end].unsqueeze(-1)).sum(dim=1)
                     del chunk
+            elif optimize:
+                scores = torch.einsum("thd,cd->thc", q.float(), k.float())
+                scores = relu_weight_sum(scores, scaled_weights, 1)
             else:
                 scores = torch.einsum("thd,cd->thc", q.float(), k.float()).relu()
                 scores = (scores * scaled_weights.unsqueeze(-1)).sum(dim=1)
+            key_columns = slice(None, width if width != physical_width else None)
             valid = (
                 thd_layout.valid_tokens[:, None]
-                & compressed_layout.valid_groups[None, :]
-                & (thd_layout.sequence_ids[:, None] == compressed_layout.sequence_ids[None, :])
+                & compressed_layout.valid_groups[None, key_columns]
+                & (thd_layout.sequence_ids[:, None] == compressed_layout.sequence_ids[None, key_columns])
                 & (
-                    compressed_layout.position_ids[None, :] + self.compress_ratio - 1
+                    compressed_layout.position_ids[None, key_columns] + self.compress_ratio - 1
                     <= thd_layout.position_ids[:, None]
                 )
             )
             if candidates is not None:
                 valid = valid & candidates
-            return scores.masked_fill(~valid, -torch.inf)
-        scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float()).relu()
-        scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
+            scores = scores.masked_fill(~valid, -torch.inf)
+            if width != physical_width:
+                scores = F.pad(scores, (0, physical_width - width), value=-torch.inf)
+            return scores
+        if optimize:
+            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float())
+            scores = relu_weight_sum(scores, scaled_weights.permute(1, 0, 2), 2)
+        else:
+            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float()).relu()
+            scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
         visible = torch.arange(1, q.shape[0] + 1, device=q.device) // self.compress_ratio
         causal = torch.arange(k.shape[0], device=q.device)[None, :] < visible[:, None]
         scores = scores.masked_fill(~causal, -torch.inf)
@@ -922,10 +985,22 @@ class CSA2Indexer(MegatronModule):
             compressed_layout=compressed_layout,
         )
 
+    @host_scope("indexer.selection.stable_topk")
     def select_indices(self, scores: torch.Tensor) -> torch.Tensor:
         """Return sorted logical positions, with -1 for masked or unavailable entries."""
-        chunk_size = getattr(self.config, "csa_query_chunk_size", 0)
+        chunk_size = indexer_sort_rows(getattr(self.config, "csa_query_chunk_size", 0))
         width = min(self.topk, scores.shape[-1])
+        fast = stable_topk_enabled() and scores.is_contiguous()
+
+        def select(chunk):
+            indices = maybe_stable_topk(chunk, width) if fast else None
+            if indices is None:
+                indices = chunk.argsort(dim=-1, descending=True, stable=True)[..., :width]
+            # Stable score ties favor earlier physical keys, then the selected
+            # positions are sorted independently before applying invalid slots.
+            indices = indices.sort(dim=-1).values
+            return indices.masked_fill(~chunk.gather(-1, indices).isfinite(), -1).int()
+
         if scores.numel() and chunk_size > 0:
             rows = scores.reshape(-1, scores.shape[-1])
             if rows.shape[0] > chunk_size:
@@ -935,21 +1010,9 @@ class CSA2Indexer(MegatronModule):
                 flat_output = output.reshape(rows.shape[0], width)
                 for start in range(0, rows.shape[0], chunk_size):
                     end = min(start + chunk_size, rows.shape[0])
-                    chunk = rows[start:end]
-                    indices = chunk.argsort(dim=-1, descending=True, stable=True)[..., :width]
-                    indices = indices.sort(dim=-1).values
-                    flat_output[start:end].copy_(
-                        indices.masked_fill(~chunk.gather(-1, indices).isfinite(), -1).int()
-                    )
-                    del indices
+                    flat_output[start:end].copy_(select(rows[start:end]))
                 return output
-        # A stable tie order preserves selection across SBHD/THD and different
-        # padding capacities. Physical order within each sequence is local order.
-        indices = scores.argsort(dim=-1, descending=True, stable=True)[
-            ..., : min(self.topk, scores.shape[-1])
-        ]
-        indices = indices.sort(dim=-1).values
-        return indices.masked_fill(~scores.gather(-1, indices).isfinite(), -1).int()
+        return select(scores)
 
     @torch.no_grad()
     @cached_native_selection
@@ -964,9 +1027,25 @@ class CSA2Indexer(MegatronModule):
         thd_layout: CSA2THDLayout,
         compressed_layout: CSA2THDCompressionLayout,
         return_candidates: bool,
+        candidate_scoring: bool = False,
     ) -> tuple[torch.Tensor, CSA2CandidateBlocks | None]:
         """Select native THD rows without retaining the full query/key score matrix."""
         chunk_size = self.config.csa_query_chunk_size
+        candidate_scoring = candidate_scoring and self.compress_ratio == 1
+        prune_future = (
+            self.owns_k
+            and candidates is None
+            and q.is_cuda
+            and isinstance(thd_layout, CSA2THDLayout)
+            and isinstance(compressed_layout, CSA2THDCompressionLayout)
+            and thd_layout.total_tokens == q.shape[0]
+            and compressed_layout.capacity == k.shape[0]
+            and compressed_layout.ratio == self.compress_ratio
+            and compressed_layout.total_tokens == thd_layout.global_total_tokens
+            and full_causal_prefix_enabled()
+        )
+        # Preserve BF16 provenance; the candidate kernel converts only selected keys.
+        score_keys = k.float() if indexer_fusion_enabled() and not candidate_scoring else k
         indices = torch.empty(
             (q.shape[0], min(self.topk, k.shape[0])), dtype=torch.int32, device=q.device
         )
@@ -991,11 +1070,13 @@ class CSA2Indexer(MegatronModule):
                 chunk_candidates = candidates[start:end]
             scores = self._score_projected(
                 q[start:end],
-                k,
+                score_keys,
                 weights[start:end],
                 candidates=chunk_candidates,
                 thd_layout=layout,
                 compressed_layout=compressed_layout,
+                candidate_scoring=candidate_scoring,
+                causal_query_end=thd_layout.global_start + end if prune_future else None,
             )
             indices[start:end].copy_(self.select_indices(scores))
             if return_candidates:
@@ -1244,6 +1325,16 @@ class CSA2Indexer(MegatronModule):
         consumes graph-connected projections through ``return_loss_inputs``;
         ``return_scores`` explicitly requests the native reference scores.
         """
+        candidate_scoring = (
+            candidate_scoring_enabled()
+            and self.compress_ratio == 1
+            and not self.use_fused_kernels
+            and self.precision == "bf16"
+            and not torch.is_grad_enabled()
+            and not return_scores
+            and not return_loss_inputs
+            and isinstance(candidates, CSA2CandidateBlocks)
+        )
         if self.precision == "mxfp8" and not self.use_fused_kernels:
             raise ValueError("CSA2 MXFP8 selection requires the fused indexer backend")
         if return_scores and return_loss_inputs:
@@ -1283,7 +1374,9 @@ class CSA2Indexer(MegatronModule):
         if return_scores or (
             native_selection and self.precision == "bf16" and not chunked_selection
         ):
-            scores = self._score_projected(q, k, weights, **score_kwargs)
+            scores = self._score_projected(
+                q, k, weights, **score_kwargs, candidate_scoring=candidate_scoring
+            )
         # Prepare while the projection graph is enabled. Selection reads these
         # same tensors under no_grad; supervised consumers retain the K owner edge.
         inputs = (
@@ -1313,6 +1406,7 @@ class CSA2Indexer(MegatronModule):
                     thd_layout=thd_layout,
                     compressed_layout=compressed_layout,
                     return_candidates=return_candidates,
+                    candidate_scoring=candidate_scoring,
                 )
             else:
                 indices = self.select_indices(selection_scores)
@@ -1851,6 +1945,7 @@ class CompressedSparseAttention2(MegatronModule):
             indices,
             self.softmax_scale,
             query_chunk_size=getattr(self.config, 'csa_query_chunk_size', 0),
+            direct_kv_accum=sparse_kv_accum_enabled(),
         )
         return output, loss
 

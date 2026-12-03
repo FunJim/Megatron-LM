@@ -25,7 +25,16 @@ def selection():
 
     @cached_native_selection
     def select(
-        indexer, q, k, weights, *, candidates, thd_layout, compressed_layout, return_candidates
+        indexer,
+        q,
+        k,
+        weights,
+        *,
+        candidates,
+        thd_layout,
+        compressed_layout,
+        return_candidates,
+        candidate_scoring=False,
     ):
         calls.append(q.tolist())
         topk = q.round().int()
@@ -89,3 +98,43 @@ def test_replay_recomputes_when_cached_selection_is_no_longer_valid(selection, i
     y.backward()
     assert calls == [x.tolist(), x.tolist()]
     assert torch.equal(x.grad, x)
+
+
+@pytest.mark.parametrize(
+    "forward_scoring,replay_scoring", [(False, False), (True, True), (False, True), (True, False)]
+)
+def test_candidate_scoring_setting_is_part_of_native_replay_key(forward_scoring, replay_scoring):
+    calls = []
+    indexer = object()
+    layout = SimpleNamespace(cp_rank=0, cp_size=1, max_seqlen=8, cu_seqlens=torch.tensor([0, 8]))
+    compressed = SimpleNamespace(ratio=1)
+
+    @cached_native_selection
+    def select(indexer, q, k, weights, *, candidate_scoring, **kwargs):
+        calls.append(candidate_scoring)
+        return torch.full_like(q, 2 if candidate_scoring else 1, dtype=torch.int32), None
+
+    def group(x):
+        setting = replay_scoring if torch.is_grad_enabled() else forward_scoring
+        with torch.no_grad():
+            indices, _ = select(
+                indexer,
+                x,
+                x,
+                x,
+                candidates=None,
+                thd_layout=layout,
+                compressed_layout=compressed,
+                return_candidates=False,
+                candidate_scoring=setting,
+            )
+        return (x * indices).sum()
+
+    x = torch.ones(2, requires_grad=True)
+    checkpoint(checkpoint_selection_scope(group), x, use_reentrant=True).backward()
+    assert calls == (
+        [forward_scoring]
+        if forward_scoring == replay_scoring
+        else [forward_scoring, replay_scoring]
+    )
+    assert torch.equal(x.grad, torch.full_like(x, 2 if replay_scoring else 1))
