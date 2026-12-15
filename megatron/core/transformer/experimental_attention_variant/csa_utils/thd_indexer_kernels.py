@@ -19,14 +19,14 @@ except ImportError:
 
 if _TRITON_AVAILABLE:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=("total_q", "NUM_SEQUENCES"))
     def _dsv4_thd_build_seq_lens_kernel(
         cu_seqlens_q,
         cu_seqlens_kv,
         q_causal_offsets,
         seq_lens,
         total_q,
-        NUM_SEQUENCES: tl.constexpr,
+        NUM_SEQUENCES,
         RATIO: tl.constexpr,
         HAS_CAUSAL_OFFSETS: tl.constexpr,
         BLOCK_ROWS: tl.constexpr,
@@ -39,7 +39,7 @@ if _TRITON_AVAILABLE:
         owner_kv_len = tl.zeros((BLOCK_ROWS,), dtype=tl.int32)
         owner_causal_offset = tl.zeros((BLOCK_ROWS,), dtype=tl.int32)
 
-        for seq in range(NUM_SEQUENCES):
+        for seq in range(0, NUM_SEQUENCES):
             q_start = tl.load(cu_seqlens_q + seq)
             q_end = tl.load(cu_seqlens_q + seq + 1)
             owns_row = launch_mask & (rows >= q_start) & (rows < q_end)
@@ -57,7 +57,16 @@ if _TRITON_AVAILABLE:
         visible = tl.where(owner_found, visible, 0)
         tl.store(seq_lens + rows, visible, mask=launch_mask)
 
-    @triton.jit
+    @triton.jit(
+        do_not_specialize=(
+            "stride_candidate_row",
+            "stride_scores_row",
+            "stride_sanitized_row",
+            "CANDIDATE_WIDTH",
+            "OUTPUT_WIDTH",
+            "SCORE_WIDTH",
+        )
+    )
     def _dsv4_thd_sanitize_topk_kernel(
         candidate_indices,
         scores,
@@ -70,18 +79,19 @@ if _TRITON_AVAILABLE:
         stride_scores_col,
         stride_sanitized_row,
         stride_sanitized_col,
-        CANDIDATE_WIDTH: tl.constexpr,
-        OUTPUT_WIDTH: tl.constexpr,
-        SCORE_WIDTH: tl.constexpr,
+        CANDIDATE_WIDTH,
+        OUTPUT_WIDTH,
+        SCORE_WIDTH,
         BLOCK_TOPK: tl.constexpr,
     ):
         """Validate one row of top-k ids and reduce its valid length."""
         row = tl.program_id(0)
+        row64 = row.to(tl.int64)
         cols = tl.arange(0, BLOCK_TOPK)
         output_mask = cols < OUTPUT_WIDTH
         candidate_mask = cols < CANDIDATE_WIDTH
         candidates = tl.load(
-            candidate_indices + row * stride_candidate_row + cols * stride_candidate_col,
+            candidate_indices + row64 * stride_candidate_row + cols * stride_candidate_col,
             mask=candidate_mask,
             other=-1,
         )
@@ -91,14 +101,14 @@ if _TRITON_AVAILABLE:
         )
         safe_candidates = tl.where(index_valid, candidates, 0)
         selected_scores = tl.load(
-            scores + row * stride_scores_row + safe_candidates * stride_scores_col,
+            scores + row64 * stride_scores_row + safe_candidates * stride_scores_col,
             mask=index_valid,
             other=-float("inf"),
         ).to(tl.float32)
         score_valid = (selected_scores > -float("inf")) & (selected_scores < float("inf"))
         valid = index_valid & score_valid
         tl.store(
-            sanitized_indices + row * stride_sanitized_row + cols * stride_sanitized_col,
+            sanitized_indices + row64 * stride_sanitized_row + cols * stride_sanitized_col,
             tl.where(valid, candidates, -1),
             mask=output_mask,
         )

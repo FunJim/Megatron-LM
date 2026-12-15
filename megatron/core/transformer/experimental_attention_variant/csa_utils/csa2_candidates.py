@@ -131,26 +131,27 @@ def candidate_blocks_from_scores(
 
 if HAVE_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=("SCORE_STRIDE", "NUM_KEYS", "NUM_BLOCKS"))
     def _block_max_kernel(
         scores,
         visible,
         output,
         block_lengths,
-        SCORE_STRIDE: tl.constexpr,
-        NUM_KEYS: tl.constexpr,
-        NUM_BLOCKS: tl.constexpr,
+        SCORE_STRIDE,
+        NUM_KEYS,
+        NUM_BLOCKS,
         BLOCK_SIZE: tl.constexpr,
         TILE_BLOCKS: tl.constexpr,
         TILE_KEYS: tl.constexpr,
     ):
         row = tl.program_id(0)
+        row64 = row.to(tl.int64)
         block_ids = tl.program_id(1) * TILE_BLOCKS + tl.arange(0, TILE_BLOCKS)
         offsets = tl.arange(0, TILE_KEYS)
         keys = block_ids[:, None] * BLOCK_SIZE + offsets[None, :]
         length = tl.load(visible + row)
         values = tl.load(
-            scores + row * SCORE_STRIDE + keys,
+            scores + row64 * SCORE_STRIDE + keys,
             (keys < tl.minimum(length, NUM_KEYS)) & (offsets[None, :] < BLOCK_SIZE),
             other=-float("inf"),
         )
@@ -158,19 +159,19 @@ if HAVE_TRITON:
         maxima = tl.where(
             (length > 0) & (block_ids == (length - 1) // BLOCK_SIZE), float("inf"), maxima
         )
-        tl.store(output + row * NUM_BLOCKS + block_ids, maxima, block_ids < NUM_BLOCKS)
+        tl.store(output + row64 * NUM_BLOCKS + block_ids, maxima, block_ids < NUM_BLOCKS)
         if tl.program_id(1) == 0:
             tl.store(block_lengths + row, tl.cdiv(length, BLOCK_SIZE))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=("NUM_BLOCKS", "TOPK"))
     def _compact_blocks_kernel(
         scores,
         top_indices,
         block_lengths,
         output,
         lengths,
-        NUM_BLOCKS: tl.constexpr,
-        TOPK: tl.constexpr,
+        NUM_BLOCKS,
+        TOPK,
         TILE_TOPK: tl.constexpr,
         TILE: tl.constexpr,
     ):
@@ -180,34 +181,36 @@ if HAVE_TRITON:
         newest block. Prefix sums also put valid IDs first in ascending order.
         """
         row = tl.program_id(0)
+        row64 = row.to(tl.int64)
         count = tl.load(block_lengths + row)
         out_cols = tl.arange(0, TILE_TOPK)
-        tl.store(output + row * TOPK + out_cols, -1, out_cols < TOPK)
-        ids = tl.load(top_indices + row * TOPK + out_cols, out_cols < TOPK, other=-1)
+        tl.store(output + row64 * TOPK + out_cols, -1, out_cols < TOPK)
+        ids = tl.load(top_indices + row64 * TOPK + out_cols, out_cols < TOPK, other=-1)
         values = tl.load(
-            scores + row * NUM_BLOCKS + ids,
+            scores + row64 * NUM_BLOCKS + ids,
             (out_cols < TOPK) & (ids >= 0) & (ids < count),
             other=float("inf"),
         )
         threshold = tl.where(count <= TOPK, -float("inf"), tl.min(values, 0))
         offsets = tl.arange(0, TILE)
+        num_tiles = tl.cdiv(NUM_BLOCKS, TILE)
         num_greater = tl.full((), 0, tl.int32)
-        for start in range(0, tl.cdiv(NUM_BLOCKS, TILE)):
+        for start in range(0, num_tiles):
             cols = start * TILE + offsets
-            vals = tl.load(scores + row * NUM_BLOCKS + cols, cols < count, other=-float("inf"))
+            vals = tl.load(scores + row64 * NUM_BLOCKS + cols, cols < count, other=-float("inf"))
             num_greater += tl.sum(((cols < count) & (vals > threshold)).to(tl.int32), 0)
         tie_budget = TOPK - num_greater
         num_equal = tl.full((), 0, tl.int32)
         num_selected = tl.full((), 0, tl.int32)
-        for start in range(0, tl.cdiv(NUM_BLOCKS, TILE)):
+        for start in range(0, num_tiles):
             cols = start * TILE + offsets
-            vals = tl.load(scores + row * NUM_BLOCKS + cols, cols < count, other=-float("inf"))
+            vals = tl.load(scores + row64 * NUM_BLOCKS + cols, cols < count, other=-float("inf"))
             valid = (cols < count) & (vals > -float("inf"))
             equal = valid & (vals == threshold)
             tie_rank = num_equal + tl.cumsum(equal.to(tl.int32), 0)
             keep = valid & ((vals > threshold) | (equal & (tie_rank <= tie_budget)))
             ranks = num_selected + tl.cumsum(keep.to(tl.int32), 0) - 1
-            tl.store(output + row * TOPK + ranks, cols, keep & (ranks < TOPK))
+            tl.store(output + row64 * TOPK + ranks, cols, keep & (ranks < TOPK))
             num_selected += tl.sum(keep.to(tl.int32), 0)
             num_equal += tl.sum(equal.to(tl.int32), 0)
         tl.store(lengths + row, num_selected)

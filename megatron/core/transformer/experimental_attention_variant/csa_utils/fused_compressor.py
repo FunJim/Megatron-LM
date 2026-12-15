@@ -309,13 +309,13 @@ def maybe_compress_thd_fused(
 
 if HAVE_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=("N",))
     def _csa2_prepare_r2_kernel(
         x,
         sources,
         valid,
         output,
-        N: tl.constexpr,
+        N,
         HIDDEN: tl.constexpr,
         STRIDE_T: tl.constexpr,
         STRIDE_D: tl.constexpr,
@@ -329,9 +329,9 @@ if HAVE_TRITON:
         value = tl.load(x + source * STRIDE_T + dim * STRIDE_D, active, other=0.0)
         tl.store(output + offset, value, offset < N)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=("N",))
     def _csa2_prepare_r2_backward_kernel(
-        grad, sources, valid, dx, N: tl.constexpr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr
+        grad, sources, valid, dx, N, HIDDEN: tl.constexpr, BLOCK: tl.constexpr
     ):
         offset = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         row, dim = offset // HIDDEN, offset % HIDDEN

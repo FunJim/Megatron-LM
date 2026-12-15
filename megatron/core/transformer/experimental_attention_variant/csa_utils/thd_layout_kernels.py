@@ -839,6 +839,18 @@ def _require_cute(message: str, *tensors: Optional[torch.Tensor]) -> None:
 _COMPILED_LAUNCH_CACHE = {}
 
 
+def _tensor_dynamic_cache_key(tensor: torch.Tensor):
+    """Cache descriptor matching ``mark_layout_dynamic(leading_dim=ndim - 1)``."""
+    ndim = tensor.ndim
+    if ndim == 0:
+        return (tensor.dtype, 0, True)
+    strides = tensor.stride()
+    if strides[-1] == 1:
+        zero_strides = tuple(i for i, s in enumerate(strides) if s == 0)
+        return (tensor.dtype, ndim, True, zero_strides)
+    return (tensor.dtype, ndim, False, tuple(tensor.shape), tuple(strides))
+
+
 def _run_compiled_launch(
     launch_fn,
     tensor_args: Tuple[torch.Tensor, ...],
@@ -847,16 +859,15 @@ def _run_compiled_launch(
 ) -> None:
     """Compile/cache a CuTe launch function and invoke it on the current stream."""
     static_arg_set = set(static_arg_indices)
+    cap = torch.cuda.get_device_capability()
     key = (
         launch_fn.__name__,
-        tuple(
-            (tensor.dtype, tuple(tensor.shape), tuple(tensor.stride())) for tensor in tensor_args
-        ),
+        cap,
+        tuple(_tensor_dynamic_cache_key(tensor) for tensor in tensor_args),
         tuple((i, scalar_args[i]) for i in static_arg_indices),
     )
     compiled = _COMPILED_LAUNCH_CACHE.get(key)
     if compiled is None:
-        cap = torch.cuda.get_device_capability()
         arch = {(9, 0): "sm_90a", (10, 0): "sm_100a", (10, 3): "sm_103a"}.get(cap)
         if arch is None:
             raise RuntimeError(
